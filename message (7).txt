@@ -28,7 +28,7 @@ local CONFIG = {
     AimActivationKey = Enum.UserInputType.MouseButton2,  -- Right Mouse Button
     AimMaxDistance = 20,
     AimFOV = 55,
-    AimSmoothness = 40,              -- lower = faster, higher = smoother
+    AimSmoothness = 45,              -- lower = faster, higher = smoother
     AimCheckLOS = true,
     AimPart = "HumanoidRootPart",
 }
