@@ -1,332 +1,517 @@
---!nocheck
 --[[
-    Hit Boxes + Aim Assist (Hold Key – Smooth, No Lag)
-    - Hitboxes: Backquote (`) toggle (green/red dot)
-    - Aim Assist: HOLD Right Mouse Button for continuous smooth tracking
-    - Aim Assist toggle: Num Lock (console message)
-    - Settings: range 24, FOV 40, HumanoidRootPart, LOS true, enemy priority
-    - Aim assist works ONLY in first‑person view
+	HitboxReach / Aim Assist / Reach. Client-side Roblox script.
+	Locally created Parts and resized handles do not alter server-authoritative
+	hitboxes, reach checks or combat validation. This only changes local client state.
 ]]
-
 local Players = game:GetService('Players')
-local ReplicatedStorage = game:GetService('ReplicatedStorage')
 local UserInputService = game:GetService('UserInputService')
 local RunService = game:GetService('RunService')
-local Camera = workspace.CurrentCamera
 
 local lplr = Players.LocalPlayer
 
---============================ CONFIG ============================--
+local env = type(getgenv) == "function" and getgenv() or nil
+if env then
+	local previous = env.HitboxReach
+	if type(previous) == "table" and type(previous.destroy) == "function" then
+		pcall(previous.destroy)
+	end
+end
+
 local CONFIG = {
-    -- Hit Boxes
-    HitboxMode = 'Player',
-    HitboxExpand = 14.4,
-    HitboxTransparency = 1,
+	HitboxExpand = 14.4,
+	HitboxTransparency = 1,
+	HitboxToggleKey = Enum.KeyCode.Backquote,
 
-    -- Aim Assist
-    AimAssistEnabled = true,         -- master toggle (Num Lock)
-    AimActivationKey = Enum.UserInputType.MouseButton2,  -- Right Mouse Button
-    AimMaxDistance = 20,
-    AimFOV = 55,
-    AimSmoothness = 45,              -- lower = faster, higher = smoother
-    AimCheckLOS = true,
-    AimPart = "HumanoidRootPart",
+	AimAssistEnabled = true,
+	AimToggleKey = Enum.KeyCode.NumLock,
+	AimActivationKey = Enum.UserInputType.MouseButton2, -- UserInputType or KeyCode
+	AimMaxDistance = 20,   -- studs
+	AimFOV = 80,           -- full cone angle, degrees (uncalibrated estimate)
+	AimSmoothness = 45,    -- per-frame blend is 1/AimSmoothness at 60 fps, frame-rate independent
+	AimCheckLOS = true,
+	AimPart = "HumanoidRootPart",
+	AimRequireFirstPerson = false, -- assumption: bedwars camera mode unconfirmed
+
+	ReachEnabled = true,
+	ReachToggleKey = Enum.KeyCode.RightBracket,
+	ReachAttackKey = Enum.UserInputType.MouseButton1,
+	ReachDistance = 22,    -- studs
+	ReachFOV = 120,        -- full cone angle, degrees, from the character's facing
+	-- ReachFire = function(player, part) end, -- UNSET: needs the game's hit path
 }
---===============================================================--
 
+local DEFAULTS = {
+	HitboxExpand = 14.4,
+	HitboxTransparency = 1,
+	AimMaxDistance = 20,
+	AimFOV = 80,
+	AimSmoothness = 45,
+	AimPart = "HumanoidRootPart",
+	ReachDistance = 22,
+	ReachFOV = 120,
+}
+
+local RENDER_BIND_NAME = "HitboxReachAim"
+local COLOR_ON = Color3.fromRGB(0, 255, 0)
+local COLOR_OFF = Color3.fromRGB(255, 0, 0)
+
+local connections = {}
+local charConns = {}
+local playerRecords = {}
 local hitboxObjects = {}
-local hitboxPlayerConns = {}
-local hitboxesActive = true
+local originalHandles = {}
+local hitboxesActive = false
+local destroyed = false
+local warnedNoFire = false
+local indicatorGui = nil
 local indicatorFrame = nil
 
--- Aim assist state
-local aimActive = CONFIG.AimAssistEnabled   -- global toggle (Num Lock)
-local isAiming = false                      -- whether activation key is held
+local aimActive = CONFIG.AimAssistEnabled
+local reachActive = CONFIG.ReachEnabled
+local isAiming = false
+
+local api
+
+local function addConnection(signal, fn)
+	local c = signal:Connect(fn)
+	connections[#connections + 1] = c
+	return c
+end
+
+local function disconnectAll(bucket)
+	for i = #bucket, 1, -1 do
+		local c = bucket[i]
+		bucket[i] = nil
+		if c then c:Disconnect() end
+	end
+end
 
 ----------------------------------------------------------------
--- HIT BOXES (your original code, unchanged)
+-- PURE HELPERS
 ----------------------------------------------------------------
-local function applyHitboxRegion()
-    if typeof(debug) ~= 'table' or typeof(debug.setconstant) ~= 'function' then
-        warn('[HitBoxes] Sword mode needs debug.setconstant — not supported.')
-        return
-    end
-    local sc = getSwordController()
-    if not sc then
-        warn('[HitBoxes] SwordController not found.')
-        return
-    end
-    pcall(debug.setconstant, sc.swingSwordInRegion, 6, (CONFIG.HitboxExpand / 3))
+local function blendAlpha(smoothness, dt)
+	local s = math.max(smoothness, 1)
+	local frames = math.clamp(dt, 0, 0.1) * 60
+	return math.clamp(1 - (1 - 1 / s) ^ frames, 0, 1)
+end
+
+local function matchesKey(input, key)
+	if typeof(key) ~= "EnumItem" then return false end
+	if key.EnumType == Enum.KeyCode then
+		return input.KeyCode == key
+	end
+	return input.UserInputType == key
+end
+
+local function isFiniteNumber(v)
+	return type(v) == "number" and v == v and v > -math.huge and v < math.huge
+end
+
+local function validateConfig()
+	local function fixNumber(name, lo, hi)
+		local v = CONFIG[name]
+		if not isFiniteNumber(v) or v < lo or v > hi then
+			warn(("HitboxReach: CONFIG.%s invalid, using %s"):format(name, tostring(DEFAULTS[name])))
+			CONFIG[name] = DEFAULTS[name]
+		end
+	end
+	fixNumber("HitboxExpand", 0, 200)
+	fixNumber("HitboxTransparency", 0, 1)
+	fixNumber("AimMaxDistance", 0.1, 5000)
+	fixNumber("AimFOV", 1, 360)
+	fixNumber("AimSmoothness", 1, 1000)
+	fixNumber("ReachDistance", 0.1, 500)
+	fixNumber("ReachFOV", 1, 360)
+	if type(CONFIG.AimPart) ~= "string" or CONFIG.AimPart == "" then
+		warn("HitboxReach: CONFIG.AimPart invalid, using " .. DEFAULTS.AimPart)
+		CONFIG.AimPart = DEFAULTS.AimPart
+	end
+	for _, name in ipairs({ "HitboxToggleKey", "AimToggleKey", "AimActivationKey", "ReachToggleKey", "ReachAttackKey" }) do
+		if typeof(CONFIG[name]) ~= "EnumItem" then
+			warn(("HitboxReach: CONFIG.%s is not an Enum, that input is disabled"):format(name))
+			CONFIG[name] = nil
+		end
+	end
+end
+
+----------------------------------------------------------------
+-- INDICATOR
+----------------------------------------------------------------
+local function setIndicatorColor()
+	if indicatorFrame then
+		indicatorFrame.BackgroundColor3 = hitboxesActive and COLOR_ON or COLOR_OFF
+	end
+end
+
+local function ensureIndicator()
+	if destroyed or (indicatorFrame and indicatorFrame.Parent) then return end
+	local playerGui = lplr:FindFirstChildOfClass("PlayerGui") or lplr:WaitForChild("PlayerGui", 10)
+	if not playerGui or destroyed then return end
+	local old = playerGui:FindFirstChild("HitboxIndicator")
+	if old then old:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "HitboxIndicator"
+	gui.ResetOnSpawn = false
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(0, 10, 0, 10)
+	frame.Position = UDim2.new(1, -14, 1, -14)
+	frame.AnchorPoint = Vector2.new(1, 1)
+	frame.BorderSizePixel = 0
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = frame
+
+	frame.Parent = gui
+	gui.Parent = playerGui
+	indicatorGui = gui
+	indicatorFrame = frame
+	setIndicatorColor()
+end
+
+----------------------------------------------------------------
+-- HITBOXES
+----------------------------------------------------------------
+local function destroyHitbox(plr)
+	local hb = hitboxObjects[plr]
+	if hb then
+		hitboxObjects[plr] = nil
+		hb:Destroy()
+	end
 end
 
 local function createHitbox(plr, char)
-    if plr == lplr or not char then return end
-    local root = char:FindFirstChild('HumanoidRootPart')
-    if not root then return end
-    if hitboxObjects[plr] then hitboxObjects[plr]:Destroy() end
-    local hitbox = Instance.new('Part')
-    hitbox.Size = Vector3.new(3, 6, 3) + Vector3.one * (CONFIG.HitboxExpand / 5)
-    hitbox.CFrame = root.CFrame
-    hitbox.CanCollide = false
-    hitbox.Massless = true
-    hitbox.Transparency = CONFIG.HitboxTransparency
-    hitbox.Color = Color3.fromRGB(255, 40, 90)
-    hitbox.Material = Enum.Material.SmoothPlastic
-    local weld = Instance.new('Motor6D')
-    weld.Part0 = hitbox
-    weld.Part1 = root
-    weld.Parent = hitbox
-    hitbox.Parent = char
-    hitboxObjects[plr] = hitbox
+	if destroyed or not hitboxesActive or plr == lplr or not char or plr.Character ~= char then return end
+	local root = char:FindFirstChild('HumanoidRootPart')
+	if not root then return end
+	destroyHitbox(plr)
+
+	local hitbox = Instance.new('Part')
+	hitbox.Name = "ReachHitbox"
+	hitbox.Size = Vector3.new(3, 6, 3) + Vector3.one * (CONFIG.HitboxExpand / 5)
+	hitbox.CFrame = root.CFrame
+	hitbox.CanCollide = false
+	hitbox.Massless = true
+	hitbox.Transparency = CONFIG.HitboxTransparency
+	hitbox.Color = Color3.fromRGB(255, 40, 90)
+	hitbox.Material = Enum.Material.SmoothPlastic
+	hitbox.CastShadow = false
+
+	local weld = Instance.new('WeldConstraint')
+	weld.Part0 = hitbox
+	weld.Part1 = root
+	weld.Parent = hitbox
+	hitbox.Parent = char
+
+	hitboxObjects[plr] = hitbox
 end
 
 local function onCharacterAdded(plr, char)
-    local root = char:WaitForChild('HumanoidRootPart', 10)
-    local hum = char:WaitForChild('Humanoid', 10)
-    if not (root and hum) then return end
-    createHitbox(plr, char)
-    hum.Died:Once(function()
-        if hitboxObjects[plr] then
-            hitboxObjects[plr]:Destroy()
-            hitboxObjects[plr] = nil
-        end
-    end)
+	local record = playerRecords[plr]
+	if not record then return end
+	local root = char:WaitForChild('HumanoidRootPart', 10)
+	local hum = char:WaitForChild('Humanoid', 10)
+	if not (root and hum) then return end
+	if destroyed or playerRecords[plr] ~= record or plr.Character ~= char then return end
+	createHitbox(plr, char)
+	if record.died then record.died:Disconnect() end
+	record.died = hum.Died:Connect(function()
+		local hb = hitboxObjects[plr]
+		if hb and hb.Parent == char then destroyHitbox(plr) end
+	end)
 end
 
 local function trackPlayer(plr)
-    if plr == lplr then return end
-    if hitboxPlayerConns[plr] then hitboxPlayerConns[plr]:Disconnect() end
-    hitboxPlayerConns[plr] = plr.CharacterAdded:Connect(function(char)
-        onCharacterAdded(plr, char)
-    end)
-    if plr.Character then task.spawn(onCharacterAdded, plr, plr.Character) end
+	if destroyed or plr == lplr or playerRecords[plr] then return end
+	local record = {}
+	playerRecords[plr] = record
+	record.added = plr.CharacterAdded:Connect(function(char)
+		onCharacterAdded(plr, char)
+	end)
+	if plr.Character then task.spawn(onCharacterAdded, plr, plr.Character) end
 end
 
-local function disableHitboxes()
-    if not hitboxesActive then return end
-    hitboxesActive = false
-    for plr, conn in pairs(hitboxPlayerConns) do
-        conn:Disconnect()
-        hitboxPlayerConns[plr] = nil
-    end
-    if hitboxAddedConn then hitboxAddedConn:Disconnect(); hitboxAddedConn = nil end
-    if hitboxRemovingConn then hitboxRemovingConn:Disconnect(); hitboxRemovingConn = nil end
-    for plr, part in pairs(hitboxObjects) do part:Destroy(); hitboxObjects[plr] = nil end
-    if indicatorFrame then indicatorFrame.BackgroundColor3 = Color3.fromRGB(255, 0, 0) end
-    print('[HitBoxes] OFF')
+local function untrackPlayer(plr)
+	local record = playerRecords[plr]
+	if record then
+		playerRecords[plr] = nil
+		if record.added then record.added:Disconnect() end
+		if record.died then record.died:Disconnect() end
+	end
+	destroyHitbox(plr)
 end
 
 local function enableHitboxes()
-    if hitboxesActive then return end
-    hitboxesActive = true
-    for _, plr in ipairs(Players:GetPlayers()) do trackPlayer(plr) end
-    if not hitboxAddedConn then
-        hitboxAddedConn = Players.PlayerAdded:Connect(function(plr) if hitboxesActive then trackPlayer(plr) end end)
-    end
-    if not hitboxRemovingConn then
-        hitboxRemovingConn = Players.PlayerRemoving:Connect(function(plr)
-            if hitboxObjects[plr] then hitboxObjects[plr]:Destroy(); hitboxObjects[plr] = nil end
-            if hitboxPlayerConns[plr] then hitboxPlayerConns[plr]:Disconnect(); hitboxPlayerConns[plr] = nil end
-        end)
-    end
-    if indicatorFrame then indicatorFrame.BackgroundColor3 = Color3.fromRGB(0, 255, 0) end
-    print('[HitBoxes] ON')
+	if destroyed or hitboxesActive then return end
+	hitboxesActive = true
+	for _, plr in ipairs(Players:GetPlayers()) do trackPlayer(plr) end
+	setIndicatorColor()
 end
 
-local function ensureLight()
-    local playerGui = lplr:FindFirstChild("PlayerGui")
-    if not playerGui then playerGui = lplr:WaitForChild("PlayerGui", 10) end
-    if not playerGui then return end
-    local oldGui = playerGui:FindFirstChild("HitboxIndicator")
-    if oldGui then oldGui:Destroy() end
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "HitboxIndicator"
-    gui.Parent = playerGui
-    local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(0, 10, 0, 10)
-    frame.Position = UDim2.new(1, -14, 1, -14)
-    frame.AnchorPoint = Vector2.new(1, 1)
-    frame.BackgroundColor3 = (CONFIG.HitboxMode == 'Sword') and Color3.fromRGB(0,255,0) or (hitboxesActive and Color3.fromRGB(0,255,0) or Color3.fromRGB(255,0,0))
-    frame.BorderSizePixel = 0
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(1, 0)
-    corner.Parent = frame
-    frame.Parent = gui
-    indicatorFrame = frame
+local function disableHitboxes()
+	if not hitboxesActive then return end
+	hitboxesActive = false
+	for plr in pairs(playerRecords) do untrackPlayer(plr) end
+	for plr in pairs(hitboxObjects) do destroyHitbox(plr) end
+	setIndicatorColor()
 end
 
 local function toggleHitboxes()
-    if CONFIG.HitboxMode ~= 'Player' then warn('[HitBoxes] Toggle only works in Player mode.') return end
-    ensureLight()
-    if hitboxesActive then disableHitboxes() else enableHitboxes() end
+	if destroyed then return end
+	ensureIndicator()
+	if hitboxesActive then disableHitboxes() else enableHitboxes() end
 end
 
-local function startHitboxes()
-    if CONFIG.HitboxMode == 'Sword' then
-        applyHitboxRegion()
-        print('[HitBoxes] Sword mode active (toggle disabled)')
-        return
-    end
-    enableHitboxes()
+----------------------------------------------------------------
+-- AIM ASSIST
+----------------------------------------------------------------
+local aimParams = RaycastParams.new()
+aimParams.FilterType = Enum.RaycastFilterType.Exclude
+aimParams.IgnoreWater = true
+local filterBuffer = {}
+
+local function fillBaseFilter()
+	table.clear(filterBuffer)
+	local mine = lplr.Character
+	if mine then filterBuffer[1] = mine end
+	for _, hb in pairs(hitboxObjects) do
+		filterBuffer[#filterBuffer + 1] = hb
+	end
+	return #filterBuffer
 end
 
--- (Reach functions removed)
-
-----------------------------------------------------------------
--- AIM ASSIST (Hold key, continuous tracking – FIRST PERSON ONLY)
-----------------------------------------------------------------
 local function getAimPart(char)
-    return char:FindFirstChild(CONFIG.AimPart) or char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head")
+	return char:FindFirstChild(CONFIG.AimPart)
+		or char:FindFirstChild("HumanoidRootPart")
+		or char:FindFirstChild("Head")
 end
 
-local function getBestAimTarget()
-    local camera = Camera
-    local cameraPos = camera.CFrame.Position
-    local cameraLook = camera.CFrame.LookVector
-    local myTeam = lplr.Team
+local function getBestAimTarget(cam)
+	local camCF = cam.CFrame
+	local camPos = camCF.Position
+	local camLook = camCF.LookVector
+	local myTeam = lplr.Team
+	local cosHalfFov = math.cos(math.rad(CONFIG.AimFOV / 2))
+	local baseCount = CONFIG.AimCheckLOS and fillBaseFilter() or 0
 
-    local bestEnemy = nil
-    local bestEnemyAngle = math.huge
-    local bestTeammate = nil
-    local bestTeammateAngle = math.huge
+	local bestPart, bestAngle, bestIsEnemy = nil, math.huge, false
 
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= lplr then
-            local char = player.Character
-            if char then
-                local targetPart = getAimPart(char)
-                if targetPart then
-                    local hum = char:FindFirstChild("Humanoid")
-                    if hum and hum.Health > 0 then
-                        local targetPos = targetPart.Position
-                        local dist = (targetPos - cameraPos).Magnitude
-                        if dist <= CONFIG.AimMaxDistance then
-                            local visible = true
-                            if CONFIG.AimCheckLOS then
-                                local ray = Ray.new(cameraPos, (targetPos - cameraPos).Unit * dist)
-                                local hit = workspace:FindPartOnRay(ray, lplr.Character)
-                                if hit and not hit:IsDescendantOf(char) then visible = false end
-                            end
-                            if visible then
-                                local dir = (targetPos - cameraPos).Unit
-                                local angle = math.deg(math.acos(cameraLook:Dot(dir)))
-                                if angle <= CONFIG.AimFOV then
-                                    local isEnemy = (player.Team ~= myTeam)
-                                    if isEnemy then
-                                        if angle < bestEnemyAngle then
-                                            bestEnemyAngle = angle
-                                            bestEnemy = targetPart
-                                        end
-                                    else
-                                        if angle < bestTeammateAngle then
-                                            bestTeammateAngle = angle
-                                            bestTeammate = targetPart
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return bestEnemy or bestTeammate
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == lplr then continue end
+		local char = player.Character
+		if not char then continue end
+
+		local targetPart = getAimPart(char)
+		if not targetPart then continue end
+
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then continue end
+
+		local targetPos = targetPart.Position
+		local offset = targetPos - camPos
+		local dist = offset.Magnitude
+		if dist < 1e-3 or dist > CONFIG.AimMaxDistance then continue end
+
+		local dir = offset / dist
+		local dot = camLook:Dot(dir)
+		if dot < cosHalfFov then continue end
+
+		if CONFIG.AimCheckLOS then
+			filterBuffer[baseCount + 1] = char
+			aimParams.FilterDescendantsInstances = filterBuffer
+			if workspace:Raycast(camPos, offset, aimParams) then continue end
+		end
+
+		local angle = math.deg(math.acos(math.clamp(dot, -1, 1)))
+		local isEnemy = (myTeam == nil) or (player.Team ~= myTeam)
+
+		local better
+		if isEnemy ~= bestIsEnemy then
+			better = isEnemy
+		else
+			better = angle < bestAngle
+		end
+		if better then
+			bestPart, bestAngle, bestIsEnemy = targetPart, angle, isEnemy
+		end
+	end
+
+	return bestPart
 end
 
-local function aimAtTarget(targetPart)
-    if not targetPart then return end
-    local cameraCF = Camera.CFrame
-    local targetPos = targetPart.Position
-    local desiredCF = CFrame.lookAt(cameraCF.Position, targetPos)
-    local newCF = cameraCF:Lerp(desiredCF, 1 / CONFIG.AimSmoothness)
-    Camera.CFrame = newCF
+local function isFirstPerson(cam)
+	local char = lplr.Character
+	if not char then return false end
+	local head = char:FindFirstChild("Head")
+	if not head then return false end
+	return (cam.CFrame.Position - head.Position).Magnitude < 1.5
 end
 
-local function isFirstPerson()
-    local char = lplr.Character
-    if not char then return false end
-    local head = char:FindFirstChild("Head")
-    local camera = Camera
-
-    if camera.CameraType == Enum.CameraType.Attach and camera.CameraSubject then
-        local subject = camera.CameraSubject
-        if subject == char:FindFirstChild("Humanoid") or subject == head then
-            return true
-        end
-    end
-
-    if head then
-        local dist = (camera.CFrame.Position - head.Position).Magnitude
-        if dist < 1 then return true end
-    end
-    return false
-end
-
-local function onRender()
-    if not aimActive then return end
-    if isAiming and isFirstPerson() then
-        local target = getBestAimTarget()
-        if target then
-            aimAtTarget(target)
-        end
-    end
-end
-
-local function startAiming()
-    if aimActive then isAiming = true end
-end
-
-local function stopAiming()
-    isAiming = false
-end
-
-local function toggleAimAssist()
-    aimActive = not aimActive
-    if not aimActive then isAiming = false end
-    print("[AimAssist] " .. (aimActive and "ENABLED" or "DISABLED") .. " (Num Lock)")
+local function onRenderStep(dt)
+	if destroyed or not aimActive or not isAiming then return end
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	if CONFIG.AimRequireFirstPerson and not isFirstPerson(cam) then return end
+	local target = getBestAimTarget(cam)
+	if not target or not target.Parent then return end
+	local camCF = cam.CFrame
+	local desired = CFrame.lookAt(camCF.Position, target.Position)
+	cam.CFrame = camCF:Lerp(desired, blendAlpha(CONFIG.AimSmoothness, dt))
 end
 
 ----------------------------------------------------------------
--- STARTUP & CONNECTIONS
+-- REACH
 ----------------------------------------------------------------
-startHitboxes()
-ensureLight()
-
-lplr.CharacterAdded:Connect(function() ensureLight() end)
-
--- Hitboxes toggle: Backquote
-UserInputService.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.KeyCode == Enum.KeyCode.Backquote then toggleHitboxes() end
-end)
-
--- Aim assist master toggle: Num Lock
-UserInputService.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.KeyCode == Enum.KeyCode.NumLock then toggleAimAssist() end
-end)
-
--- Activation key: hold Right Mouse Button
-UserInputService.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.UserInputType == CONFIG.AimActivationKey then startAiming() end
-end)
-UserInputService.InputEnded:Connect(function(input, gp)
-    if gp then return end
-    if input.UserInputType == CONFIG.AimActivationKey then stopAiming() end
-end)
-
--- Continuous aim loop
-RunService.RenderStepped:Connect(onRender)
-
-if getgenv then
-    getgenv().HitboxReach = {
-        config = CONFIG,
-        toggle = toggleHitboxes,
-        enabled = function() return hitboxesActive end,
-    }
+local function applyHandle(tool)
+	local handle = tool:FindFirstChild("Handle")
+	if not (handle and handle:IsA("BasePart")) then return end
+	if not originalHandles[handle] then originalHandles[handle] = handle.Size end
+	local o = originalHandles[handle]
+	handle.Size = Vector3.new(o.X, o.Y, math.max(o.Z, CONFIG.ReachDistance))
 end
 
-print('[HitBoxes+AimAssist] Ready — Backquote toggles hitboxes | Num Lock toggles aim assist')
-print('[AimAssist] Hold Right Mouse Button for smooth tracking (only works in FIRST PERSON) | Range 24 | FOV 40 | Enemy priority')
+local function restoreHandle(handle)
+	local size = originalHandles[handle]
+	if size then
+		originalHandles[handle] = nil
+		if handle.Parent then handle.Size = size end
+	end
+end
+
+local function restoreHandles()
+	for handle in pairs(originalHandles) do restoreHandle(handle) end
+end
+
+local function applyAllHandles()
+	local char = lplr.Character
+	if not char then return end
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("Tool") then applyHandle(child) end
+	end
+end
+
+local function watchCharacter(char)
+	disconnectAll(charConns)
+	charConns[#charConns + 1] = char.ChildAdded:Connect(function(child)
+		if reachActive and not destroyed and child:IsA("Tool") then applyHandle(child) end
+	end)
+	charConns[#charConns + 1] = char.ChildRemoved:Connect(function(child)
+		if child:IsA("Tool") then
+			local handle = child:FindFirstChild("Handle")
+			if handle then restoreHandle(handle) end
+		end
+	end)
+	if reachActive then applyAllHandles() end
+end
+
+local function getReachTarget()
+	local char = lplr.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return nil end
+	local origin, look = root.Position, root.CFrame.LookVector
+	local cosHalf = math.cos(math.rad(CONFIG.ReachFOV / 2))
+	local myTeam = lplr.Team
+	local bestPlayer, bestPart, bestDist = nil, nil, math.huge
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == lplr then continue end
+		if myTeam ~= nil and player.Team == myTeam then continue end
+		local pchar = player.Character
+		local part = pchar and pchar:FindFirstChild("HumanoidRootPart")
+		local hum = pchar and pchar:FindFirstChildOfClass("Humanoid")
+		if not part or not hum or hum.Health <= 0 then continue end
+		local offset = part.Position - origin
+		local dist = offset.Magnitude
+		if dist < 1e-3 or dist > CONFIG.ReachDistance then continue end
+		if look:Dot(offset / dist) < cosHalf then continue end
+		if dist < bestDist then bestPlayer, bestPart, bestDist = player, part, dist end
+	end
+	return bestPlayer, bestPart
+end
+
+local function setReach(on)
+	reachActive = on
+	if on then applyAllHandles() else restoreHandles() end
+end
+
+local function onReachAttack()
+	local player, part = getReachTarget()
+	if not player then return end
+	if type(CONFIG.ReachFire) == "function" then
+		pcall(CONFIG.ReachFire, player, part)
+	elseif not warnedNoFire then
+		warnedNoFire = true
+		warn("HitboxReach: CONFIG.ReachFire is unset, so no hit is sent. Needs the game's hit path.")
+	end
+end
+
+----------------------------------------------------------------
+-- STARTUP / SHUTDOWN
+----------------------------------------------------------------
+local function destroy()
+	if destroyed then return end
+	destroyed = true
+	isAiming = false
+	aimActive = false
+	reachActive = false
+	pcall(function() RunService:UnbindFromRenderStep(RENDER_BIND_NAME) end)
+	disconnectAll(connections)
+	disconnectAll(charConns)
+	restoreHandles()
+	disableHitboxes()
+	for plr in pairs(playerRecords) do untrackPlayer(plr) end
+	for plr in pairs(hitboxObjects) do destroyHitbox(plr) end
+	if indicatorGui then indicatorGui:Destroy() end
+	indicatorGui, indicatorFrame = nil, nil
+	if env and env.HitboxReach == api then env.HitboxReach = nil end
+end
+
+validateConfig()
+ensureIndicator()
+enableHitboxes()
+
+addConnection(Players.PlayerAdded, function(plr)
+	if hitboxesActive then trackPlayer(plr) end
+end)
+
+addConnection(Players.PlayerRemoving, function(plr)
+	untrackPlayer(plr)
+end)
+
+addConnection(lplr.CharacterAdded, watchCharacter)
+if lplr.Character then watchCharacter(lplr.Character) end
+
+addConnection(UserInputService.InputBegan, function(input, gp)
+	if gp or destroyed then return end
+	if matchesKey(input, CONFIG.HitboxToggleKey) then toggleHitboxes() end
+	if matchesKey(input, CONFIG.AimToggleKey) then
+		aimActive = not aimActive
+		if not aimActive then isAiming = false end
+	end
+	if aimActive and matchesKey(input, CONFIG.AimActivationKey) then
+		isAiming = true
+	end
+	if matchesKey(input, CONFIG.ReachToggleKey) then setReach(not reachActive) end
+	if reachActive and matchesKey(input, CONFIG.ReachAttackKey) then onReachAttack() end
+end)
+
+addConnection(UserInputService.InputEnded, function(input)
+	if matchesKey(input, CONFIG.AimActivationKey) then isAiming = false end
+end)
+
+addConnection(UserInputService.WindowFocusReleased, function()
+	isAiming = false
+end)
+
+RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value + 1, onRenderStep)
+
+api = {
+	config = CONFIG,
+	toggle = toggleHitboxes,
+	enabled = function() return hitboxesActive end,
+	reachTarget = getReachTarget,
+	setReach = setReach,
+	destroy = destroy,
+}
+if env then env.HitboxReach = api end
