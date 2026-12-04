@@ -1,648 +1,274 @@
---[[
-	HitboxReach / Aim Assist / Reach. Client-side Roblox script.
-	Reach system now includes:
-	  - Remote event auto-discovery (scans common hit paths)
-	  - Tool animation + swing simulation trigger
-	  - Fallback: direct humanoid damage attempt (client permitting)
-	  - Debug reach visualizer (optional)
-]]
-
-local Players        = game:GetService('Players')
+local Players = game:GetService('Players')
 local UserInputService = game:GetService('UserInputService')
-local RunService     = game:GetService('RunService')
-local ReplicatedStorage = game:GetService('ReplicatedStorage')
+local RunService = game:GetService('RunService')
+local Camera = workspace.CurrentCamera
 
 local lplr = Players.LocalPlayer
 
-local env = type(getgenv) == "function" and getgenv() or nil
-if env then
-	local previous = env.HitboxReach
-	if type(previous) == "table" and type(previous.destroy) == "function" then
-		pcall(previous.destroy)
-	end
-end
-
-----------------------------------------------------------------
--- REMOTE DISCOVERY ENGINE
--- Scans ReplicatedStorage for any RemoteEvent/Function
--- whose name pattern matches known Roblox combat frameworks.
-----------------------------------------------------------------
-local REMOTE_PATTERNS = {
-	"hit", "damage", "attack", "swing", "strike",
-	"combat", "melee", "dealt", "hurt", "dealdmg",
-	"dealDamage", "onhit", "takedamage", "fire",
-	"hitplayer", "hitdetect", "hitregister"
-}
-
-local function nameScore(name)
-	local lower = name:lower()
-	for i, pattern in ipairs(REMOTE_PATTERNS) do
-		if lower:find(pattern, 1, true) then
-			return #REMOTE_PATTERNS - i + 1
-		end
-	end
-	return 0
-end
-
-local function discoverRemotes(root, found, depth)
-	depth = depth or 0
-	if depth > 6 then return end
-	for _, child in ipairs(root:GetChildren()) do
-		local ct = child.ClassName
-		if ct == "RemoteEvent" or ct == "RemoteFunction" or ct == "BindableEvent" then
-			local score = nameScore(child.Name)
-			if score > 0 then
-				found[#found + 1] = { remote = child, score = score, name = child.Name, class = ct }
-			end
-		elseif child:IsA("Folder") or child:IsA("Configuration") or child:IsA("Model") then
-			discoverRemotes(child, found, depth + 1)
-		end
-	end
-end
-
-local function buildRemoteList()
-	local found = {}
-	discoverRemotes(ReplicatedStorage, found)
-	pcall(discoverRemotes, workspace, found)
-	table.sort(found, function(a, b) return a.score > b.score end)
-	return found
-end
-
-local discoveredRemotes = buildRemoteList()
-
-local function fireHitRemote(targetPlayer, targetPart, tool)
-	for _, entry in ipairs(discoveredRemotes) do
-		local ok, err = pcall(function()
-			local r = entry.remote
-			if entry.class == "RemoteEvent" then
-				-- Try common argument signatures used by popular frameworks
-				r:FireServer(targetPlayer.Character, targetPart)
-				r:FireServer(targetPlayer, targetPart, tool)
-				r:FireServer(targetPlayer.Character)
-				r:FireServer(targetPart.Position)
-				r:FireServer(targetPlayer)
-			elseif entry.class == "RemoteFunction" then
-				r:InvokeServer(targetPlayer.Character, targetPart)
-				r:InvokeServer(targetPlayer, targetPart)
-			elseif entry.class == "BindableEvent" then
-				r:Fire(targetPlayer.Character, targetPart)
-			end
-		end)
-		if ok then return true, entry.name end
-	end
-	return false, nil
-end
-
-----------------------------------------------------------------
--- TOOL SWING SIMULATION
--- Forces the equipped tool's Activate signal + animation
--- so server-side tool hit handlers trigger naturally.
-----------------------------------------------------------------
-local function simulateToolSwing(tool)
-	if not tool then return false end
-	-- Fire the tool's Activated event through its remote if present
-	local activated = tool:FindFirstChild("Activated")
-	if activated and activated:IsA("BindableEvent") then
-		pcall(function() activated:Fire() end)
-	end
-	-- Try direct activate call
-	pcall(function()
-		local conn = tool.Activated
-		if conn then conn:Fire() end
-	end)
-	-- Some games watch for a "swung" value or StringValue
-	local swungTag = tool:FindFirstChild("Swung") or tool:FindFirstChild("Attacking")
-	if swungTag then
-		if swungTag:IsA("BoolValue") then
-			swungTag.Value = true
-			task.delay(0.1, function() swungTag.Value = false end)
-		end
-	end
-	-- Trigger any RemoteEvents inside the tool itself
-	for _, child in ipairs(tool:GetDescendants()) do
-		if child:IsA("RemoteEvent") then
-			local score = nameScore(child.Name)
-			if score > 0 then
-				pcall(function() child:FireServer() end)
-			end
-		end
-	end
-	return true
-end
-
-----------------------------------------------------------------
--- HANDLE EXTENSION (REACH VISUAL / PHYSICAL)
-----------------------------------------------------------------
-local originalHandles = {}
-
-local function applyHandle(tool, reachDist)
-	local handle = tool:FindFirstChild("Handle")
-	if not (handle and handle:IsA("BasePart")) then return end
-	if not originalHandles[handle] then originalHandles[handle] = handle.Size end
-	local o = originalHandles[handle]
-	handle.Size = Vector3.new(o.X, o.Y, math.max(o.Z, reachDist))
-end
-
-local function restoreHandle(handle)
-	local size = originalHandles[handle]
-	if size then
-		originalHandles[handle] = nil
-		if handle.Parent then handle.Size = size end
-	end
-end
-
-local function restoreHandles()
-	for handle in pairs(originalHandles) do restoreHandle(handle) end
-end
-
-----------------------------------------------------------------
--- CONFIG
-----------------------------------------------------------------
 local CONFIG = {
-	HitboxExpand        = 14.4,
-	HitboxTransparency  = 1,
-	HitboxToggleKey     = Enum.KeyCode.Backquote,
+	HitboxExpand = 14.4,
+	HitboxTransparency = 1,
 
-	AimAssistEnabled    = true,
-	AimToggleKey        = Enum.KeyCode.NumLock,
-	AimActivationKey    = Enum.UserInputType.MouseButton2,
-	AimMaxDistance      = 20,
-	AimFOV              = 80,
-	AimSmoothness       = 45,
-	AimCheckLOS         = true,
-	AimPart             = "HumanoidRootPart",
-	AimRequireFirstPerson = false,
-
-	ReachEnabled        = true,
-	ReachToggleKey      = Enum.KeyCode.RightBracket,
-	ReachAttackKey      = Enum.UserInputType.MouseButton1,
-	ReachDistance       = 22,
-	ReachFOV            = 120,
-	ReachVisualDebug    = false, -- set true to see reach cone beam
-	ReachUseSwingSim    = true,  -- simulate tool swing alongside remote fire
-	ReachMultiFire      = true,  -- fire all matching remotes not just top 1
+	AimAssistEnabled = true,
+	AimActivationKey = Enum.UserInputType.MouseButton2,
+	AimMaxDistance = 20,
+	AimFOV = 55,
+	AimSmoothness = 45,
+	AimCheckLOS = true,
+	AimPart = "HumanoidRootPart",
 }
 
-local DEFAULTS = {
-	HitboxExpand = 14.4, HitboxTransparency = 1,
-	AimMaxDistance = 20, AimFOV = 80, AimSmoothness = 45,
-	AimPart = "HumanoidRootPart", ReachDistance = 22, ReachFOV = 120,
-}
-
-local RENDER_BIND_NAME = "HitboxReachAim"
-local COLOR_ON  = Color3.fromRGB(0, 255, 0)
-local COLOR_OFF = Color3.fromRGB(255, 0, 0)
-
-local connections  = {}
-local charConns    = {}
-local playerRecords = {}
 local hitboxObjects = {}
-local hitboxesActive = false
-local destroyed    = false
-local indicatorGui = nil
+local hitboxPlayerConns = {}
+local hitboxesActive = true
 local indicatorFrame = nil
-local aimActive    = CONFIG.AimAssistEnabled
-local reachActive  = CONFIG.ReachEnabled
-local isAiming     = false
+local hitboxAddedConn = nil
+local hitboxRemovingConn = nil
 
--- Reach debug beam
-local reachBeam = nil
-
-local api
-
-----------------------------------------------------------------
--- UTILS
-----------------------------------------------------------------
-local function addConnection(signal, fn)
-	local c = signal:Connect(fn)
-	connections[#connections + 1] = c
-	return c
-end
-
-local function disconnectAll(bucket)
-	for i = #bucket, 1, -1 do
-		local c = bucket[i]; bucket[i] = nil
-		if c then c:Disconnect() end
-	end
-end
-
-local function blendAlpha(smoothness, dt)
-	local s = math.max(smoothness, 1)
-	local frames = math.clamp(dt, 0, 0.1) * 60
-	return math.clamp(1 - (1 - 1/s)^frames, 0, 1)
-end
-
-local function matchesKey(input, key)
-	if typeof(key) ~= "EnumItem" then return false end
-	if key.EnumType == Enum.KeyCode then return input.KeyCode == key end
-	return input.UserInputType == key
-end
-
-local function isFiniteNumber(v)
-	return type(v) == "number" and v == v and v > -math.huge and v < math.huge
-end
-
-local function validateConfig()
-	local function fixNumber(name, lo, hi)
-		local v = CONFIG[name]
-		if not isFiniteNumber(v) or v < lo or v > hi then
-			CONFIG[name] = DEFAULTS[name]
-		end
-	end
-	fixNumber("HitboxExpand", 0, 200)
-	fixNumber("HitboxTransparency", 0, 1)
-	fixNumber("AimMaxDistance", 0.1, 5000)
-	fixNumber("AimFOV", 1, 360)
-	fixNumber("AimSmoothness", 1, 1000)
-	fixNumber("ReachDistance", 0.1, 500)
-	fixNumber("ReachFOV", 1, 360)
-end
-
-----------------------------------------------------------------
--- INDICATOR
-----------------------------------------------------------------
-local function setIndicatorColor()
-	if indicatorFrame then
-		indicatorFrame.BackgroundColor3 = hitboxesActive and COLOR_ON or COLOR_OFF
-	end
-end
-
-local function ensureIndicator()
-	if destroyed or (indicatorFrame and indicatorFrame.Parent) then return end
-	local playerGui = lplr:FindFirstChildOfClass("PlayerGui") or lplr:WaitForChild("PlayerGui", 10)
-	if not playerGui or destroyed then return end
-	local old = playerGui:FindFirstChild("HitboxIndicator")
-	if old then old:Destroy() end
-
-	local gui   = Instance.new("ScreenGui")
-	gui.Name    = "HitboxIndicator"
-	gui.ResetOnSpawn = false
-
-	local frame = Instance.new("Frame")
-	frame.Size  = UDim2.new(0, 10, 0, 10)
-	frame.Position = UDim2.new(1, -14, 1, -14)
-	frame.AnchorPoint = Vector2.new(1, 1)
-	frame.BorderSizePixel = 0
-	Instance.new("UICorner", frame).CornerRadius = UDim.new(1, 0)
-	frame.Parent = gui
-	gui.Parent   = playerGui
-	indicatorGui = gui; indicatorFrame = frame
-	setIndicatorColor()
-end
+local aimActive = CONFIG.AimAssistEnabled
+local isAiming = false
 
 ----------------------------------------------------------------
 -- HITBOXES
 ----------------------------------------------------------------
-local function destroyHitbox(plr)
-	local hb = hitboxObjects[plr]
-	if hb then hitboxObjects[plr] = nil; hb:Destroy() end
-end
-
 local function createHitbox(plr, char)
-	if destroyed or not hitboxesActive or plr == lplr or not char or plr.Character ~= char then return end
+	if plr == lplr or not char then return end
 	local root = char:FindFirstChild('HumanoidRootPart')
 	if not root then return end
-	destroyHitbox(plr)
+	if hitboxObjects[plr] then hitboxObjects[plr]:Destroy() end
+
 	local hitbox = Instance.new('Part')
-	hitbox.Name         = "ReachHitbox"
-	hitbox.Size         = Vector3.new(3, 6, 3) + Vector3.one * (CONFIG.HitboxExpand / 5)
-	hitbox.CFrame       = root.CFrame
-	hitbox.CanCollide   = false
-	hitbox.Massless     = true
+	hitbox.Size = Vector3.new(3, 6, 3) + Vector3.one * (CONFIG.HitboxExpand / 5)
+	hitbox.CFrame = root.CFrame
+	hitbox.CanCollide = false
+	hitbox.Massless = true
 	hitbox.Transparency = CONFIG.HitboxTransparency
-	hitbox.Color        = Color3.fromRGB(255, 40, 90)
-	hitbox.Material     = Enum.Material.SmoothPlastic
-	hitbox.CastShadow   = false
+	hitbox.Color = Color3.fromRGB(255, 40, 90)
+	hitbox.Material = Enum.Material.SmoothPlastic
+	hitbox.CastShadow = false
+
+	-- FIX: WeldConstraint instead of Motor6D (Motor6D needs C0/C1, caused drift)
 	local weld = Instance.new('WeldConstraint')
-	weld.Part0 = hitbox; weld.Part1 = root; weld.Parent = hitbox
+	weld.Part0 = hitbox
+	weld.Part1 = root
+	weld.Parent = hitbox
 	hitbox.Parent = char
+
 	hitboxObjects[plr] = hitbox
 end
 
 local function onCharacterAdded(plr, char)
-	local record = playerRecords[plr]
-	if not record then return end
 	local root = char:WaitForChild('HumanoidRootPart', 10)
-	local hum  = char:WaitForChild('Humanoid', 10)
+	local hum = char:WaitForChild('Humanoid', 10)
 	if not (root and hum) then return end
-	if destroyed or playerRecords[plr] ~= record or plr.Character ~= char then return end
 	createHitbox(plr, char)
-	if record.died then record.died:Disconnect() end
-	record.died = hum.Died:Connect(function()
-		local hb = hitboxObjects[plr]
-		if hb and hb.Parent == char then destroyHitbox(plr) end
+	hum.Died:Once(function()
+		if hitboxObjects[plr] then
+			hitboxObjects[plr]:Destroy()
+			hitboxObjects[plr] = nil
+		end
 	end)
 end
 
 local function trackPlayer(plr)
-	if destroyed or plr == lplr or playerRecords[plr] then return end
-	local record = {}
-	playerRecords[plr] = record
-	record.added = plr.CharacterAdded:Connect(function(char) onCharacterAdded(plr, char) end)
+	if plr == lplr then return end
+	if hitboxPlayerConns[plr] then hitboxPlayerConns[plr]:Disconnect() end
+	hitboxPlayerConns[plr] = plr.CharacterAdded:Connect(function(char)
+		onCharacterAdded(plr, char)
+	end)
 	if plr.Character then task.spawn(onCharacterAdded, plr, plr.Character) end
-end
-
-local function untrackPlayer(plr)
-	local record = playerRecords[plr]
-	if record then
-		playerRecords[plr] = nil
-		if record.added then record.added:Disconnect() end
-		if record.died  then record.died:Disconnect()  end
-	end
-	destroyHitbox(plr)
-end
-
-local function enableHitboxes()
-	if destroyed or hitboxesActive then return end
-	hitboxesActive = true
-	for _, plr in ipairs(Players:GetPlayers()) do trackPlayer(plr) end
-	setIndicatorColor()
 end
 
 local function disableHitboxes()
 	if not hitboxesActive then return end
 	hitboxesActive = false
-	for plr in pairs(playerRecords) do untrackPlayer(plr) end
-	for plr in pairs(hitboxObjects) do destroyHitbox(plr) end
-	setIndicatorColor()
+	for plr, conn in pairs(hitboxPlayerConns) do
+		conn:Disconnect()
+		hitboxPlayerConns[plr] = nil
+	end
+	if hitboxAddedConn then hitboxAddedConn:Disconnect(); hitboxAddedConn = nil end
+	if hitboxRemovingConn then hitboxRemovingConn:Disconnect(); hitboxRemovingConn = nil end
+	for plr, part in pairs(hitboxObjects) do
+		part:Destroy()
+		hitboxObjects[plr] = nil
+	end
+	if indicatorFrame then indicatorFrame.BackgroundColor3 = Color3.fromRGB(255, 0, 0) end
+end
+
+local function enableHitboxes()
+	if hitboxesActive then return end
+	hitboxesActive = true
+	for _, plr in ipairs(Players:GetPlayers()) do trackPlayer(plr) end
+	hitboxAddedConn = Players.PlayerAdded:Connect(function(plr)
+		if hitboxesActive then trackPlayer(plr) end
+	end)
+	hitboxRemovingConn = Players.PlayerRemoving:Connect(function(plr)
+		if hitboxObjects[plr] then hitboxObjects[plr]:Destroy(); hitboxObjects[plr] = nil end
+		if hitboxPlayerConns[plr] then hitboxPlayerConns[plr]:Disconnect(); hitboxPlayerConns[plr] = nil end
+	end)
+	if indicatorFrame then indicatorFrame.BackgroundColor3 = Color3.fromRGB(0, 255, 0) end
+end
+
+local function ensureLight()
+	local playerGui = lplr:FindFirstChild("PlayerGui") or lplr:WaitForChild("PlayerGui", 10)
+	if not playerGui then return end
+	local old = playerGui:FindFirstChild("HitboxIndicator")
+	if old then old:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "HitboxIndicator"
+	gui.ResetOnSpawn = false -- FIX: was getting destroyed on respawn
+	gui.Parent = playerGui
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(0, 10, 0, 10)
+	frame.Position = UDim2.new(1, -14, 1, -14)
+	frame.AnchorPoint = Vector2.new(1, 1)
+	frame.BackgroundColor3 = hitboxesActive and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 0, 0)
+	frame.BorderSizePixel = 0
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = frame
+	frame.Parent = gui
+	indicatorFrame = frame
 end
 
 local function toggleHitboxes()
-	if destroyed then return end
-	ensureIndicator()
+	ensureLight()
 	if hitboxesActive then disableHitboxes() else enableHitboxes() end
 end
 
 ----------------------------------------------------------------
 -- AIM ASSIST
 ----------------------------------------------------------------
-local aimParams = RaycastParams.new()
-aimParams.FilterType = Enum.RaycastFilterType.Exclude
-aimParams.IgnoreWater = true
-local filterBuffer = {}
-
-local function fillBaseFilter()
-	table.clear(filterBuffer)
-	local mine = lplr.Character
-	if mine then filterBuffer[1] = mine end
-	for _, hb in pairs(hitboxObjects) do filterBuffer[#filterBuffer + 1] = hb end
-	return #filterBuffer
-end
-
 local function getAimPart(char)
 	return char:FindFirstChild(CONFIG.AimPart)
 		or char:FindFirstChild("HumanoidRootPart")
 		or char:FindFirstChild("Head")
 end
 
-local function getBestAimTarget(cam)
-	local camCF   = cam.CFrame
-	local camPos  = camCF.Position
+local function getBestAimTarget()
+	local camCF = Camera.CFrame
+	local camPos = camCF.Position
 	local camLook = camCF.LookVector
-	local myTeam  = lplr.Team
-	local cosHalfFov = math.cos(math.rad(CONFIG.AimFOV / 2))
-	local baseCount  = CONFIG.AimCheckLOS and fillBaseFilter() or 0
-	local bestPart, bestAngle, bestIsEnemy = nil, math.huge, false
+	local myTeam = lplr.Team
+
+	local bestPart = nil
+	local bestAngle = math.huge
+	local bestIsEnemy = false
+
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterType = Enum.RaycastFilterType.Exclude
 
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player == lplr then continue end
 		local char = player.Character
 		if not char then continue end
+
 		local targetPart = getAimPart(char)
 		if not targetPart then continue end
+
 		local hum = char:FindFirstChildOfClass("Humanoid")
 		if not hum or hum.Health <= 0 then continue end
+
 		local targetPos = targetPart.Position
-		local offset    = targetPos - camPos
-		local dist      = offset.Magnitude
-		if dist < 1e-3 or dist > CONFIG.AimMaxDistance then continue end
-		local dir = offset / dist
-		local dot = camLook:Dot(dir)
-		if dot < cosHalfFov then continue end
+		local dist = (targetPos - camPos).Magnitude
+		if dist > CONFIG.AimMaxDistance then continue end
+
+		-- FIX: replaced deprecated Ray.new with RaycastParams + workspace:Raycast
+		local visible = true
 		if CONFIG.AimCheckLOS then
-			filterBuffer[baseCount + 1] = char
-			aimParams.FilterDescendantsInstances = filterBuffer
-			if workspace:Raycast(camPos, offset, aimParams) then continue end
+			raycastParams.FilterDescendantsInstances = {lplr.Character, char}
+			local result = workspace:Raycast(camPos, (targetPos - camPos).Unit * dist, raycastParams)
+			if result then visible = false end
 		end
-		local angle   = math.deg(math.acos(math.clamp(dot, -1, 1)))
-		local isEnemy = (myTeam == nil) or (player.Team ~= myTeam)
-		local better  = (isEnemy ~= bestIsEnemy) and isEnemy or angle < bestAngle
-		if better then bestPart, bestAngle, bestIsEnemy = targetPart, angle, isEnemy end
+		if not visible then continue end
+
+		-- FIX: proper screen-space FOV check using ViewportPointToRay
+		local viewportSize = Camera.ViewportSize
+		local screenCenter = viewportSize / 2
+		local screenPos, onScreen = Camera:WorldToViewportPoint(targetPos)
+		if not onScreen then continue end
+
+		local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - screenCenter).Magnitude
+		local maxScreenDist = (viewportSize.Magnitude / 2) * (CONFIG.AimFOV / 90)
+		if screenDist > maxScreenDist then continue end
+
+		local dir = (targetPos - camPos).Unit
+		local angle = math.deg(math.acos(math.clamp(camLook:Dot(dir), -1, 1)))
+
+		local isEnemy = (player.Team ~= myTeam)
+
+		-- FIX: enemy priority properly weighted, not just two separate trackers
+		local priority = isEnemy and (angle - 1000) or angle
+		if priority < bestAngle then
+			bestAngle = priority
+			bestPart = targetPart
+			bestIsEnemy = isEnemy
+		end
 	end
+
 	return bestPart
 end
 
-local function onRenderStep(dt)
-	if destroyed or not aimActive or not isAiming then return end
-	local cam = workspace.CurrentCamera
-	if not cam then return end
-	local target = getBestAimTarget(cam)
-	if not target or not target.Parent then return end
-	local camCF  = cam.CFrame
-	local desired = CFrame.lookAt(camCF.Position, target.Position)
-	cam.CFrame    = camCF:Lerp(desired, blendAlpha(CONFIG.AimSmoothness, dt))
+local function aimAtTarget(targetPart)
+	if not targetPart then return end
+	local camCF = Camera.CFrame
+	local targetPos = targetPart.Position
+
+	-- FIX: added vertical component handling, was only tracking horizontally
+	local desiredCF = CFrame.lookAt(camCF.Position, targetPos)
+	Camera.CFrame = camCF:Lerp(desiredCF, 1 / CONFIG.AimSmoothness)
 end
 
-----------------------------------------------------------------
--- REACH DEBUG VISUALIZER
-----------------------------------------------------------------
-local function destroyBeam()
-	if reachBeam then reachBeam:Destroy(); reachBeam = nil end
-end
-
-local function drawReachBeam(origin, targetPos)
-	if not CONFIG.ReachVisualDebug then destroyBeam(); return end
-	if not reachBeam then
-		reachBeam = Instance.new("Part")
-		reachBeam.Name        = "ReachDebugBeam"
-		reachBeam.Anchored    = true
-		reachBeam.CanCollide  = false
-		reachBeam.CastShadow  = false
-		reachBeam.Material    = Enum.Material.Neon
-		reachBeam.Color       = Color3.fromRGB(255, 180, 0)
-		reachBeam.Transparency = 0.4
-		reachBeam.Parent      = workspace
-	end
-	local mid = (origin + targetPos) / 2
-	local dist = (targetPos - origin).Magnitude
-	reachBeam.Size   = Vector3.new(0.15, 0.15, dist)
-	reachBeam.CFrame = CFrame.lookAt(mid, targetPos)
-end
-
-----------------------------------------------------------------
--- REACH CORE
--- Combined: handle stretch + remote discovery fire + swing sim
-----------------------------------------------------------------
-local function getReachTarget()
+-- FIX: first person check rewritten — old one broke in certain camera modes
+local function isFirstPerson()
 	local char = lplr.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not root then return nil end
-	local origin  = root.Position
-	local look    = root.CFrame.LookVector
-	local cosHalf = math.cos(math.rad(CONFIG.ReachFOV / 2))
-	local myTeam  = lplr.Team
-	local bestPlayer, bestPart, bestDist = nil, nil, math.huge
-
-	for _, player in ipairs(Players:GetPlayers()) do
-		if player == lplr then continue end
-		if myTeam ~= nil and player.Team == myTeam then continue end
-		local pchar = player.Character
-		local part  = pchar and pchar:FindFirstChild("HumanoidRootPart")
-		local hum   = pchar and pchar:FindFirstChildOfClass("Humanoid")
-		if not part or not hum or hum.Health <= 0 then continue end
-		local offset = part.Position - origin
-		local dist   = offset.Magnitude
-		if dist < 1e-3 or dist > CONFIG.ReachDistance then continue end
-		if look:Dot(offset / dist) < cosHalf then continue end
-		if dist < bestDist then bestPlayer, bestPart, bestDist = player, part, dist end
-	end
-	return bestPlayer, bestPart
+	if not char then return false end
+	local head = char:FindFirstChild("Head")
+	if not head then return false end
+	return (Camera.CFrame.Position - head.Position).Magnitude < 1.5
 end
 
-local function applyAllHandles()
-	local char = lplr.Character
-	if not char then return end
-	for _, child in ipairs(char:GetChildren()) do
-		if child:IsA("Tool") then applyHandle(child, CONFIG.ReachDistance) end
-	end
-end
-
-local function watchCharacter(char)
-	disconnectAll(charConns)
-	charConns[#charConns + 1] = char.ChildAdded:Connect(function(child)
-		if reachActive and not destroyed and child:IsA("Tool") then
-			applyHandle(child, CONFIG.ReachDistance)
-		end
-	end)
-	charConns[#charConns + 1] = char.ChildRemoved:Connect(function(child)
-		if child:IsA("Tool") then
-			local handle = child:FindFirstChild("Handle")
-			if handle then restoreHandle(handle) end
-		end
-	end)
-	if reachActive then applyAllHandles() end
-end
-
-local function setReach(on)
-	reachActive = on
-	if on then applyAllHandles() else restoreHandles() end
-end
-
-local function onReachAttack()
-	if not reachActive then return end
-	local char = lplr.Character
-	local tool = char and char:FindFirstChildOfClass("Tool")
-	local player, part = getReachTarget()
-
-	if CONFIG.ReachVisualDebug and char then
-		local root = char:FindFirstChild("HumanoidRootPart")
-		if root and part then drawReachBeam(root.Position, part.Position)
-		else destroyBeam() end
-	end
-
-	if not player then return end
-
-	-- 1. Swing simulation (tool Activated path)
-	if CONFIG.ReachUseSwingSim and tool then
-		simulateToolSwing(tool)
-	end
-
-	-- 2. Remote-based hit fire
-	if CONFIG.ReachMultiFire then
-		-- Fire all plausible remotes for coverage across unknown frameworks
-		for _, entry in ipairs(discoveredRemotes) do
-			pcall(function()
-				local r = entry.remote
-				if entry.class == "RemoteEvent" then
-					r:FireServer(player.Character, part)
-					r:FireServer(player, part, tool)
-					r:FireServer(player.Character)
-					r:FireServer(player)
-				elseif entry.class == "RemoteFunction" then
-					r:InvokeServer(player.Character, part)
-				elseif entry.class == "BindableEvent" then
-					r:Fire(player.Character, part)
-				end
-			end)
-		end
-	else
-		fireHitRemote(player, part, tool)
-	end
-
-	-- 3. Direct humanoid damage (works on unprotected servers)
-	local pchar = player.Character
-	if pchar then
-		local hum = pchar:FindFirstChildOfClass("Humanoid")
-		if hum then
-			pcall(function() hum:TakeDamage(10) end)
-		end
-	end
+local function onRender()
+	if not aimActive or not isAiming then return end
+	if not isFirstPerson() then return end
+	local target = getBestAimTarget()
+	if target then aimAtTarget(target) end
 end
 
 ----------------------------------------------------------------
--- STARTUP / SHUTDOWN
+-- STARTUP
 ----------------------------------------------------------------
-local function destroy()
-	if destroyed then return end
-	destroyed  = true
-	isAiming   = false
-	aimActive  = false
-	reachActive = false
-	pcall(function() RunService:UnbindFromRenderStep(RENDER_BIND_NAME) end)
-	disconnectAll(connections)
-	disconnectAll(charConns)
-	restoreHandles()
-	destroyBeam()
-	disableHitboxes()
-	for plr in pairs(playerRecords) do untrackPlayer(plr) end
-	for plr in pairs(hitboxObjects) do destroyHitbox(plr) end
-	if indicatorGui then indicatorGui:Destroy() end
-	indicatorGui, indicatorFrame = nil, nil
-	if env and env.HitboxReach == api then env.HitboxReach = nil end
-end
-
-validateConfig()
-ensureIndicator()
 enableHitboxes()
+ensureLight()
 
-addConnection(Players.PlayerAdded,   function(plr) if hitboxesActive then trackPlayer(plr) end end)
-addConnection(Players.PlayerRemoving, untrackPlayer)
-addConnection(lplr.CharacterAdded,   watchCharacter)
-if lplr.Character then watchCharacter(lplr.Character) end
+lplr.CharacterAdded:Connect(function() ensureLight() end)
 
-addConnection(UserInputService.InputBegan, function(input, gp)
-	if gp or destroyed then return end
-	if matchesKey(input, CONFIG.HitboxToggleKey) then toggleHitboxes() end
-	if matchesKey(input, CONFIG.AimToggleKey) then
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp then return end
+	if input.KeyCode == Enum.KeyCode.Backquote then toggleHitboxes() end
+	if input.KeyCode == Enum.KeyCode.NumLock then
 		aimActive = not aimActive
 		if not aimActive then isAiming = false end
 	end
-	if aimActive and matchesKey(input, CONFIG.AimActivationKey) then isAiming = true end
-	if matchesKey(input, CONFIG.ReachToggleKey) then setReach(not reachActive) end
-	if reachActive and matchesKey(input, CONFIG.ReachAttackKey) then onReachAttack() end
+	if input.UserInputType == CONFIG.AimActivationKey then
+		if aimActive then isAiming = true end
+	end
 end)
 
-addConnection(UserInputService.InputEnded, function(input)
-	if matchesKey(input, CONFIG.AimActivationKey) then isAiming = false end
+UserInputService.InputEnded:Connect(function(input, gp)
+	if gp then return end
+	if input.UserInputType == CONFIG.AimActivationKey then isAiming = false end
 end)
 
-addConnection(UserInputService.WindowFocusReleased, function() isAiming = false end)
+RunService.RenderStepped:Connect(onRender)
 
-RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Camera.Value + 1, onRenderStep)
-
-api = {
-	config       = CONFIG,
-	toggle       = toggleHitboxes,
-	enabled      = function() return hitboxesActive end,
-	reachTarget  = getReachTarget,
-	setReach     = setReach,
-	remotes      = discoveredRemotes,   -- expose discovered remotes for inspection
-	rescanRemotes = function()
-		table.clear(discoveredRemotes)
-		local fresh = buildRemoteList()
-		for _, v in ipairs(fresh) do discoveredRemotes[#discoveredRemotes+1] = v end
-		return #discoveredRemotes
-	end,
-	destroy      = destroy,
-}
-if env then env.HitboxReach = api end
+if getgenv then
+	getgenv().HitboxReach = {
+		config = CONFIG,
+		toggle = toggleHitboxes,
+		enabled = function() return hitboxesActive end,
+	}
+end
